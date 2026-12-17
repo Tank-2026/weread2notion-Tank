@@ -1,3 +1,9 @@
+我的资料
+cli.py
+
+
+
+
 import argparse
 import logging
 import os
@@ -36,10 +42,10 @@ load_dotenv()
 WEREAD_URL = "https://weread.qq.com/"
 WEREAD_GATEWAY_URL = "https://i.weread.qq.com/api/agent/gateway"
 # 微信读书 Skill 协议版本：网关会校验此版本号，过低时返回 upgrade_info 并拒绝请求
-# （2026-10-11 起网关强制要求 1.0.6，旧版 1.0.4 报「skill 需要升级」）。
-# 下次网关升级时，可在 workflow 环境变量里直接覆盖，无需改代码：
-#   export WEREAD_SKILL_VERSION=1.0.7
-WEREAD_SKILL_VERSION = os.getenv("WEREAD_SKILL_VERSION") or "1.0.6"
+# （2026-12-17 起网关强制要求 1.0.7，旧版 1.0.6 报「skill 需要升级」）。
+# 网关返回 upgrade_info 时，request() 会自动按 latest_version 重试，通常无需手动改；
+# 也可用环境变量固定版本：export WEREAD_SKILL_VERSION=1.0.7
+WEREAD_SKILL_VERSION = os.getenv("WEREAD_SKILL_VERSION") or "1.0.7"
 # Notion 官方限流约 3 次/秒，所有写操作统一节流，避免 429。
 # 网络较差时可调大：export NOTION_WRITE_INTERVAL=0.5
 def _parse_write_interval():
@@ -201,8 +207,7 @@ class WeReadGatewayClient:
             }
         )
 
-    @retry(stop_max_attempt_number=3, wait_fixed=5000)
-    def request(self, api_name, **kwargs):
+    def _post(self, api_name, **kwargs):
         payload = {
             "api_name": api_name,
             "skill_version": WEREAD_SKILL_VERSION,
@@ -215,6 +220,21 @@ class WeReadGatewayClient:
             data = response.json()
         except ValueError:
             data = {}
+        return response, data
+
+    @retry(stop_max_attempt_number=3, wait_fixed=5000)
+    def request(self, api_name, **kwargs):
+        global WEREAD_SKILL_VERSION
+        response, data = self._post(api_name, **kwargs)
+        # 网关会在 skill 版本升级后拒绝旧版本请求，并给出 latest_version。
+        # 自动按最新版本重试一次，避免每次升级都要手动改代码。
+        if data.get("upgrade_info"):
+            info = data.get("upgrade_info")
+            latest = info.get("latest_version") if isinstance(info, dict) else None
+            if latest and latest != WEREAD_SKILL_VERSION:
+                WEREAD_SKILL_VERSION = latest
+                print(f"微信读书 skill 版本已升级到 {latest}，自动重试")
+                response, data = self._post(api_name, **kwargs)
         if data.get("upgrade_info"):
             raise Exception(f"微信读书 skill 需要升级: {data.get('upgrade_info')}")
         errcode = data.get("errcode", 0)
@@ -612,15 +632,14 @@ def update_read_properties(page_id, bookId, sort=None):
     保证页面 ID 稳定、省 API。
 
     Sort 修复：/shelf/sync 不返回 Sort，若这里不写，新书 / 已存在的书 Sort 会一直为空。
-    这里用「微信读书笔记排序（有笔记时）」或「最后阅读时间」补齐，读完的书因此也有 Sort。
+    兜底链为「笔记排序 / 最后阅读时间 → 读完时间 → 开始时间」，读完的书因此也能补上 Sort。
     """
     if not has_any_property(
         ("状态", "阅读时长", "阅读进度", "开始时间", "结束时间", "时间", "Sort")
     ):
         return
     raw = {}
-    if sort and "Sort" in data_source_property_types:
-        raw["Sort"] = normalize_sort(sort)
+    read_info = None
     if has_any_property(
         ("状态", "阅读时长", "阅读进度", "开始时间", "结束时间", "时间")
     ):
@@ -643,6 +662,18 @@ def update_read_properties(page_id, bookId, sort=None):
             started_at = timestamp_to_local(read_info.get("startedDate"))
             if started_at and "开始时间" in data_source_property_types:
                 raw["开始时间"] = started_at
+    if "Sort" in data_source_property_types:
+        # Sort 兜底链：笔记排序 / 最后阅读时间 → 读完时间 → 开始时间。
+        # 部分老书 / 导入书在 /shelf/sync 里 readUpdateTime=0、也不在 /user/notebooks 里，
+        # 但 /book/getprogress 仍返回 finishedDate（「结束时间」列就是这么写进去的），
+        # 用它兜底，读完的书就不会再出现 Sort 空白。
+        final_sort = normalize_sort(sort)
+        if final_sort is None and read_info is not None:
+            final_sort = normalize_sort(
+                read_info.get("finishedDate")
+            ) or normalize_sort(read_info.get("startedDate"))
+        if final_sort:
+            raw["Sort"] = final_sort
     raw = {name: value for name, value in raw.items() if value is not None}
     payload = build_notion_properties(raw)
     if payload:
@@ -1516,3 +1547,4 @@ def main(argv=None):
 
 if __name__ == "__main__":
     main()
+    
