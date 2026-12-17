@@ -1,9 +1,3 @@
-我的资料
-cli.py
-
-
-
-
 import argparse
 import logging
 import os
